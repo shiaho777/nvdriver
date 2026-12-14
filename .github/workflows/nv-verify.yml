@@ -1,0 +1,89 @@
+name: Offline tools verification
+on:
+  push:
+    branches: [codex/verify-nvdriver-1215]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+jobs:
+  rust-and-fixtures:
+    name: Workspace and tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install host tools used by the gates
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils \
+            bc bison flex libelf-dev dwarves zstd kmod
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          cargo --version
+          rustfmt --version
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Offline regression tests
+        run: |
+          python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
+          PYTHONPATH=tests/offline:tools python3 -m unittest tools/test_nv_nice.py tests/offline/test_compare_software_controls_empty.py tests/offline/test_build_receipt.py tests/offline/test_bench_and_gate_tools.py tests/offline/test_pcie_link_profile.py
+          python3 -m unittest discover -s tests/gpu-bench
+      - name: Workspace checks
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+  kernel-modules:
+    name: kernel module build (nvidia_rs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install build deps and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils bc bison flex libelf-dev dwarves \
+            zstd kmod linux-headers-generic
+          hdr=$(ls -d /usr/src/linux-headers-*-generic 2>/dev/null | sort -V | tail -1)
+          test -n "$hdr" || { echo "no generic headers found"; ls -d /usr/src/linux-headers-* || true; exit 2; }
+          kv=${hdr##*/linux-headers-}
+          echo "headers: $hdr (kernel $kv)"
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=$kv" >> "$GITHUB_ENV"
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+      - name: make modules
+        run: make modules
+      - name: Code generation
+        run: |
+          make -C src/nvidia audit-codegen
+          python3 tools/check_native_codegen.py
+      - name: Gate tests
+        run: |
+          NV_RS_KERNEL_IBT=1 python3 -m unittest tests/kernel-module-gate/test_gate_cases.py
+          python3 tests/kernel-module-gate/test_kernel_archive.py
